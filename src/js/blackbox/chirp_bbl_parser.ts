@@ -1213,7 +1213,8 @@ function handleIFrame(state: ParserState, ctx: ParseContext) {
         return;
     }
 
-    state.previous2 = state.previous;
+    // Firmware restarts its history at each I frame: both slots hold it.
+    state.previous2 = state.current;
     state.previous = state.current;
     state.lastIFrame = new Int32Array(state.current);
     state.current = new Int32Array(ctx.fieldCount);
