@@ -61,6 +61,13 @@ export interface OpenLoopResponse {
     startIndex: number;
 }
 
+/** The D loop A = G·C_D per frequency bin, on the bins of the matching TransferFunction. */
+export interface DLoopResponse {
+    hReal: Float64Array;
+    hImag: Float64Array;
+    coherence: Float64Array;
+}
+
 /** Current simplified tuning slider values as decimals (1.0 = 100). */
 export interface CurrentSliders {
     masterMultiplier?: number;
@@ -232,6 +239,57 @@ function buildTransferFunction(
 }
 
 // ---------------------------------------------------------------------------
+// D loop
+// ---------------------------------------------------------------------------
+
+/**
+ * Measure the D loop A = G·C_D, the part of the open loop that setpoint → gyro
+ * does not show.
+ *
+ * Betaflight runs P and I on the error but D on the gyro. With G the craft from
+ * PID sum to gyro, the logged D term is -C_D·gyro and gyro is G·pidSum, so
+ * A = -D / pidSum. Both are measured against the chirp excitation, because
+ * D and the PID sum also carry gyro noise that runs around the loop.
+ *
+ * @param reference - chirp excitation, a signal the loop does not feed back into
+ * @param dTerm - logged D term, with the sign the firmware gives it
+ * @param pidSum - sum of all logged PID terms, same unit as dTerm
+ */
+export function dLoopResponse(
+    reference: Signal,
+    dTerm: Signal,
+    pidSum: Signal,
+    sampleRate: number,
+    segmentSize: number,
+): DLoopResponse {
+    const toD = welchTransferFunction(reference, dTerm, sampleRate, segmentSize);
+    const toSum = welchTransferFunction(reference, pidSum, sampleRate, segmentSize);
+    const n = toSum.frequencies.length;
+    const hReal = new Float64Array(n);
+    const hImag = new Float64Array(n);
+    const coherence = new Float64Array(n);
+
+    for (let k = 0; k < n; k++) {
+        const sumRe = toSum.hReal[k];
+        const sumIm = toSum.hImag[k];
+        const sumMagSq = sumRe * sumRe + sumIm * sumIm;
+        if (sumMagSq === 0) {
+            continue;
+        }
+        hReal[k] = -(toD.hReal[k] * sumRe + toD.hImag[k] * sumIm) / sumMagSq;
+        hImag[k] = -(toD.hImag[k] * sumRe - toD.hReal[k] * sumIm) / sumMagSq;
+        coherence[k] = Math.min(toD.coherence[k], toSum.coherence[k]);
+    }
+
+    return { hReal, hImag, coherence };
+}
+
+/** Whether any part of the D loop was measured well enough to work out margins from. */
+export function isDLoopUsable(dLoop: DLoopResponse) {
+    return dLoop.coherence.some((c) => c >= CROSSOVER_COHERENCE_MIN);
+}
+
+// ---------------------------------------------------------------------------
 // Gain recommendation
 // ---------------------------------------------------------------------------
 
@@ -300,8 +358,9 @@ export const PHASE_MARGIN_PRESETS = {
  * 10-inch. Targeting margin instead lets the frequency fall out of the
  * measurement, which is self-calibrating across airframe sizes.
  *
- *   - P (pi_gain): loop gain scaled to place crossover where the open loop
- *     still has `targetPhaseMarginDeg` of margin
+ *   - P (pi_gain): loop gain scaled to place crossover where the P/I loop
+ *     still has `targetPhaseMarginDeg` of margin, then limited so that neither
+ *     the P/I loop nor the full loop gets fragile
  *   - I (i_gain): scaled from low-frequency tracking error
  *   - D (d_gain): held (see computeGainScales)
  *   - FF (feedforward_gain): tracks P
@@ -310,33 +369,41 @@ export const PHASE_MARGIN_PRESETS = {
  * All outputs are slider multiplier values (1.0 = default, stored as ×100 integers).
  *
  * @param currentSliders - Current simplified tuning slider values as decimals (1.0 = 100)
- * @param [targetPhaseMarginDeg] - Desired open-loop phase margin in degrees
+ * @param [targetPhaseMarginDeg] - Desired phase margin of the P/I loop in degrees
+ * @param [dLoop] - D loop from dLoopResponse(); leave out for an axis without D
  */
 export function recommendGains(
     tf: TransferFunction,
     currentSliders: CurrentSliders,
-    targetPhaseMarginDeg = PHASE_MARGIN_PRESETS.NORMAL,
+    targetPhaseMarginDeg: number = PHASE_MARGIN_PRESETS.NORMAL,
+    dLoop: DLoopResponse | null = null,
 ) {
     const openLoop = openLoopResponse(tf);
-    const metrics = extractMetrics(tf, openLoop, targetPhaseMarginDeg);
-    const scales = computeGainScales(metrics, tf, openLoop);
+    const metrics = extractMetrics(tf, openLoop, targetPhaseMarginDeg, dLoop);
+    const scales = computeGainScales(metrics, tf, openLoop, dLoop);
     const proposed = buildProposedSliders(currentSliders, scales);
     const analysis = { ...metrics, ...scales };
     return { proposed, analysis };
 }
 
-function extractMetrics(tf: TransferFunction, openLoop: OpenLoopResponse, targetPhaseMarginDeg: number) {
+function extractMetrics(
+    tf: TransferFunction,
+    openLoop: OpenLoopResponse,
+    targetPhaseMarginDeg: number,
+    dLoop: DLoopResponse | null,
+) {
     const { frequencies, magnitude, coherence } = tf;
     const bandwidthHz = findBandwidth(frequencies, magnitude, coherence);
     const { resonantPeakDb, resonantFreqHz } = findResonantPeak(frequencies, magnitude, coherence);
-    const crossover = findOpenLoopCrossover(tf, openLoop);
+    const piCrossover = findOpenLoopCrossover(tf, openLoop);
+    const crossover = dLoop ? findOpenLoopCrossover(tf, openLoopResponse(tf, dLoop)) : piCrossover;
     const target = findTargetCrossover(tf, openLoop, targetPhaseMarginDeg);
     const lowFreqErrorDb = computeLowFreqError(frequencies, magnitude, coherence);
     const noiseFloorHz = findNoiseFloor(frequencies, coherence);
     const meanCoherence = computeMeanCoherence(frequencies, coherence);
     const loopDelayMs = estimateLoopDelayMs(tf, openLoop);
     const maxAchievablePhaseMarginDeg = findMaxAchievablePhaseMargin(tf, openLoop);
-    const sensitivityLimitedGain = scanSensitivity(tf, openLoop, MAX_SENSITIVITY_PEAK).withinBound;
+    const sensitivityLimitedGain = scanSensitivity(tf, openLoop, dLoop, MAX_SENSITIVITY_PEAK).withinBound;
 
     return {
         bandwidthHz,
@@ -350,10 +417,13 @@ function extractMetrics(tf: TransferFunction, openLoop: OpenLoopResponse, target
         // the gain actually applied is searched against the narrower interval
         // the margin target admits, in computeGainScales().
         sensitivityLimitedGain,
-        // True open-loop crossover and the phase margin there. Both are Number.NaN when
+        // Crossover of the full loop and the phase margin there. Both are Number.NaN when
         // no crossing exists inside the coherent band.
         openLoopCrossoverHz: crossover ? crossover.frequencyHz : Number.NaN,
         phaseMarginDeg: crossover ? crossover.phaseMarginDeg : Number.NaN,
+        // Margin of the P/I loop, which is what the presets aim at. Equal to
+        // phaseMarginDeg on an axis without D.
+        piPhaseMarginDeg: piCrossover ? piCrossover.phaseMarginDeg : Number.NaN,
         // Highest crossover placeable at the target margin, and the loop-gain
         // change needed to get there.
         targetCrossoverHz: target ? target.frequencyHz : Number.NaN,
@@ -374,11 +444,21 @@ type GainScales = ReturnType<typeof computeGainScales>;
 // ---------------------------------------------------------------------------
 
 /**
- * Recover the open-loop response L from the measured closed loop T:
+ * Recover the open-loop response from the measured closed loop T.
  *
- *   L = T / (1 - T)
+ * Without `dLoop` this is the P/I loop, cut at the error with D still closed:
  *
- * With T = a + bi this is [(a - a² - b²) + i·b] / [(1-a)² + b²].
+ *   Le = T / (1 - T) = G·C_PI / (1 + G·C_D)
+ *
+ * With T = a + bi this is [(a - a² - b²) + i·b] / [(1-a)² + b²]. It is the loop
+ * the P/I slider scales, so the gain target works on it.
+ *
+ * With `dLoop` it is the full loop, cut at the motors, where motor lag, filter
+ * delay and propwash act. This is the one that says how stable the craft is:
+ *
+ *   L = Le·(1 + A) + A = G·(C_PI + C_D)
+ *
+ * The two are the same on an axis without D.
  *
  * Phase margin, gain crossover and loop delay are all open-loop properties.
  * Reading them off the closed-loop response instead gives numbers that look
@@ -398,8 +478,9 @@ type GainScales = ReturnType<typeof computeGainScales>;
  * change across the gap stays under 180 deg — a few bins of a rate loop.
  *
  * @param tf - transfer function from welchTransferFunction()
+ * @param [dLoop] - D loop from dLoopResponse()
  */
-export function openLoopResponse(tf: TransferFunction): OpenLoopResponse {
+export function openLoopResponse(tf: TransferFunction, dLoop: DLoopResponse | null = null): OpenLoopResponse {
     const { frequencies, hReal, hImag, coherence } = tf;
     const n = frequencies.length;
     const magnitude = new Float64Array(n).fill(Number.NaN);
@@ -416,7 +497,7 @@ export function openLoopResponse(tf: TransferFunction): OpenLoopResponse {
     let offset = 0;
     let previousRaw: number | null = null;
     for (let k = startIndex; k < n; k++) {
-        if (coherence[k] < CROSSOVER_COHERENCE_MIN) {
+        if (coherence[k] < CROSSOVER_COHERENCE_MIN || (dLoop && dLoop.coherence[k] < CROSSOVER_COHERENCE_MIN)) {
             continue;
         }
         const a = hReal[k];
@@ -425,8 +506,13 @@ export function openLoopResponse(tf: TransferFunction): OpenLoopResponse {
         if (Number.isNaN(denominator) || denominator <= 1e-12) {
             continue;
         }
-        const real = (a - a * a - b * b) / denominator;
-        const imag = b / denominator;
+        let real = (a - a * a - b * b) / denominator;
+        let imag = b / denominator;
+        if (dLoop) {
+            const dRe = dLoop.hReal[k];
+            const dIm = dLoop.hImag[k];
+            [real, imag] = [real + real * dRe - imag * dIm + dRe, imag + real * dIm + imag * dRe + dIm];
+        }
         magnitude[k] = Math.hypot(real, imag);
 
         const raw = Math.atan2(imag, real) * (180 / Math.PI);
@@ -495,8 +581,13 @@ function findTargetCrossover(tf: TransferFunction, openLoop: OpenLoopResponse, t
 }
 
 /**
- * Peak sensitivity |S| = |1/(1 + k·L)| over the coherent band, for a loop whose
- * gain has been scaled by `gainScale`.
+ * Peak sensitivity of the full loop over the coherent band, with the P/I gain
+ * scaled by `gainScale`. D keeps its gain, so the full loop does not scale as a
+ * whole, but it factors into the P/I loop and the D loop:
+ *
+ *   1 + L(k) = (1 + A)·(1 + k·Le)
+ *
+ * Without `dLoop`, A is zero and this is |1/(1 + k·Le)|.
  *
  * Peak sensitivity is the distance from the Nyquist curve to the -1 point:
  * Ms = 1/(shortest distance). Phase margin only constrains the curve at the
@@ -506,16 +597,25 @@ function findTargetCrossover(tf: TransferFunction, openLoop: OpenLoopResponse, t
  * yet small. Scaling gain lifts the curve there too, at a frequency the phase
  * margin test never looks at.
  */
-function peakSensitivityAtGain(tf: TransferFunction, openLoop: OpenLoopResponse, gainScale: number) {
+function peakSensitivityAtGain(
+    tf: TransferFunction,
+    openLoop: OpenLoopResponse,
+    dLoop: DLoopResponse | null,
+    gainScale: number,
+) {
     let peak = 0;
     for (let k = openLoop.startIndex; k < tf.frequencies.length; k++) {
         if (Number.isNaN(openLoop.magnitude[k]) || tf.coherence[k] < CROSSOVER_COHERENCE_MIN) {
             continue;
         }
+        if (dLoop && dLoop.coherence[k] < CROSSOVER_COHERENCE_MIN) {
+            continue;
+        }
         const phaseRad = (openLoop.phase[k] * Math.PI) / 180;
         const real = 1 + gainScale * openLoop.magnitude[k] * Math.cos(phaseRad);
         const imag = gainScale * openLoop.magnitude[k] * Math.sin(phaseRad);
-        const distance = Math.hypot(real, imag);
+        const dDistance = dLoop ? Math.hypot(1 + dLoop.hReal[k], dLoop.hImag[k]) : 1;
+        const distance = Math.hypot(real, imag) * dDistance;
         if (distance > 1e-9) {
             const sensitivity = 1 / distance;
             if (sensitivity > peak) {
@@ -524,6 +624,19 @@ function peakSensitivityAtGain(tf: TransferFunction, openLoop: OpenLoopResponse,
         }
     }
     return peak > 0 ? peak : Number.NaN;
+}
+
+// The larger peak of the P/I loop and the full loop. Checking both means that
+// taking D into account can only make the recommendation more careful.
+function worstPeakSensitivityAtGain(
+    tf: TransferFunction,
+    openLoop: OpenLoopResponse,
+    dLoop: DLoopResponse | null,
+    gainScale: number,
+) {
+    const piPeak = peakSensitivityAtGain(tf, openLoop, null, gainScale);
+    const fullPeak = dLoop ? peakSensitivityAtGain(tf, openLoop, dLoop, gainScale) : piPeak;
+    return Number.isNaN(fullPeak) ? piPeak : Math.max(piPeak, fullPeak);
 }
 
 /**
@@ -549,13 +662,19 @@ function peakSensitivityAtGain(tf: TransferFunction, openLoop: OpenLoopResponse,
  * reason they cannot be reasoned about separately: there is no safe direction to
  * assume, so the grid has to be measured either way.
  */
-function scanSensitivity(tf: TransferFunction, openLoop: OpenLoopResponse, limit: number, maxGain = GAIN_SCALE_MAX) {
+function scanSensitivity(
+    tf: TransferFunction,
+    openLoop: OpenLoopResponse,
+    dLoop: DLoopResponse | null,
+    limit: number,
+    maxGain = GAIN_SCALE_MAX,
+) {
     let withinBound = Number.NaN;
     let leastBad = Number.NaN;
     let bestPeak = Infinity;
 
     for (let gain = GAIN_SCALE_MIN; gain <= maxGain + 1e-9; gain += GAIN_SCAN_STEP) {
-        const peak = peakSensitivityAtGain(tf, openLoop, gain);
+        const peak = worstPeakSensitivityAtGain(tf, openLoop, dLoop, gain);
         if (!Number.isFinite(peak)) {
             // Nothing coherent to judge by; leave the gain untouched.
             const hold = Math.min(1, maxGain);
@@ -737,12 +856,17 @@ function gainClampLimitOf(gainClamped: boolean, requestedGain: number) {
 }
 
 // The highest admissible gain that keeps peak sensitivity within MAX_SENSITIVITY_PEAK.
-function robustGain(tf: TransferFunction, openLoop: OpenLoopResponse, admissibleMax: number) {
-    const peak = peakSensitivityAtGain(tf, openLoop, admissibleMax);
+function robustGain(
+    tf: TransferFunction,
+    openLoop: OpenLoopResponse,
+    dLoop: DLoopResponse | null,
+    admissibleMax: number,
+) {
+    const peak = worstPeakSensitivityAtGain(tf, openLoop, dLoop, admissibleMax);
     if (Number.isNaN(peak) || peak <= MAX_SENSITIVITY_PEAK) {
         return { piScale: admissibleMax, sensitivityUnreachable: false };
     }
-    const { withinBound, leastBad } = scanSensitivity(tf, openLoop, MAX_SENSITIVITY_PEAK, admissibleMax);
+    const { withinBound, leastBad } = scanSensitivity(tf, openLoop, dLoop, MAX_SENSITIVITY_PEAK, admissibleMax);
     if (Number.isFinite(withinBound)) {
         return { piScale: withinBound, sensitivityUnreachable: false };
     }
@@ -763,7 +887,12 @@ function integralScale(lowFreqErrorDb: number) {
     return 1;
 }
 
-function computeGainScales(metrics: GainMetrics, tf: TransferFunction, openLoop: OpenLoopResponse) {
+function computeGainScales(
+    metrics: GainMetrics,
+    tf: TransferFunction,
+    openLoop: OpenLoopResponse,
+    dLoop: DLoopResponse | null,
+) {
     const { gainToTarget, lowFreqErrorDb, noiseFloorHz, resonantPeakDb } = metrics;
 
     // P (via pi_gain) is bounded by two independent conditions.
@@ -771,7 +900,8 @@ function computeGainScales(metrics: GainMetrics, tf: TransferFunction, openLoop:
     // 1. Phase margin: place crossover where the open loop still has the target
     //    margin. If the phase never falls that far inside the coherent band
     //    there is no measured basis for a gain change, so hold rather than guess.
-    // 2. Peak sensitivity: keep Ms within MAX_SENSITIVITY_PEAK.
+    // 2. Peak sensitivity: keep Ms within MAX_SENSITIVITY_PEAK, for the P/I
+    //    loop and for the full loop.
     //
     // The second is not implied by the first. Phase margin constrains the
     // Nyquist curve only at crossover; on a 5-inch measured here the sensitivity
@@ -815,7 +945,14 @@ function computeGainScales(metrics: GainMetrics, tf: TransferFunction, openLoop:
 
     // Common case: what the margin target asks for is already within the
     // robustness bound. Take it exactly, rather than off the scan grid.
-    const { piScale, sensitivityUnreachable } = robustGain(tf, openLoop, admissibleMax);
+    //
+    // The P/I loop goes first and its answer caps the search on the full loop.
+    // Ms is not monotonic in gain, so without the cap the least bad gain for the
+    // full loop could be higher than the one the P/I loop allows.
+    const piLoopGain = robustGain(tf, openLoop, null, admissibleMax);
+    const { piScale, sensitivityUnreachable } = dLoop
+        ? robustGain(tf, openLoop, dLoop, piLoopGain.piScale)
+        : piLoopGain;
 
     // Which of the two conditions limited the gain, reported so it is visible
     // rather than implied. Judged against the admissible ceiling with a
@@ -890,7 +1027,7 @@ function computeGainScales(metrics: GainMetrics, tf: TransferFunction, openLoop:
         sensitivityUnreachable,
         // Peak sensitivity the recommendation is predicted to land at, reported so
         // the effect of applying it on robustness is visible rather than implied.
-        predictedSensitivityPeakDb: 20 * Math.log10(peakSensitivityAtGain(tf, openLoop, finalPiScale)),
+        predictedSensitivityPeakDb: 20 * Math.log10(peakSensitivityAtGain(tf, openLoop, dLoop, finalPiScale)),
     };
 }
 
@@ -910,7 +1047,7 @@ function buildProposedSliders(currentSliders: CurrentSliders, scales: GainScales
 }
 
 // ---------------------------------------------------------------------------
-// Sensitivity function  S = 1 - T
+// Sensitivity function  S = 1 / (1 + L)
 // ---------------------------------------------------------------------------
 
 export type GainRecommendation = ReturnType<typeof recommendGains>;
@@ -919,20 +1056,29 @@ export type StepResponse = ReturnType<typeof computeStepResponse>;
 export type Spectrogram = ReturnType<typeof computeSpectrogram>;
 
 /**
- * Compute the sensitivity function S(f) = 1 - T(f) from the measured
- * closed-loop transfer function.  Peak |S| indicates robustness:
- * > 6 dB means the tune is fragile.
+ * Compute the sensitivity function S(f) = 1/(1 + L) of the full loop.  Peak |S|
+ * indicates robustness: > 6 dB means the tune is fragile.
+ *
+ * 1 - T is the sensitivity of the P/I loop only. With D on the gyro,
+ * 1 + L = (1 + Le)·(1 + A), so the full loop has S = (1 - T)/(1 + A).
  */
-export function computeSensitivity(tf: TransferFunction) {
-    const { frequencies, hReal, hImag, coherence } = tf;
+export function computeSensitivity(tf: TransferFunction, dLoop: DLoopResponse | null = null) {
+    const { frequencies, hReal, hImag } = tf;
     const n = frequencies.length;
+    const coherence = dLoop ? tf.coherence.map((c, k) => Math.min(c, dLoop.coherence[k])) : tf.coherence;
     const magnitude = new Float64Array(n);
     const phase = new Float64Array(n);
     let peakDb = -Infinity;
 
     for (let k = 0; k < n; k++) {
-        const sRe = 1 - hReal[k];
-        const sIm = -hImag[k];
+        let sRe = 1 - hReal[k];
+        let sIm = -hImag[k];
+        if (dLoop) {
+            const dRe = 1 + dLoop.hReal[k];
+            const dIm = dLoop.hImag[k];
+            const magSq = dRe * dRe + dIm * dIm;
+            [sRe, sIm] = [(sRe * dRe + sIm * dIm) / magSq, (sIm * dRe - sRe * dIm) / magSq];
+        }
         const mag = Math.hypot(sRe, sIm);
         magnitude[k] = mag > 1e-20 ? 20 * Math.log10(mag) : -Infinity;
         phase[k] = Math.atan2(sIm, sRe) * (180 / Math.PI);

@@ -40,6 +40,8 @@ import {
     computeSensitivity,
     computeStepResponse,
     computeSpectrogram,
+    dLoopResponse,
+    isDLoopUsable,
     type CurrentSliders,
     type GainRecommendation,
     type Sensitivity,
@@ -129,8 +131,8 @@ export function useAutotune() {
             if (!axis) {
                 continue;
             }
-            const rec = recommendGains(axis.transferFunction, result.currentSliders, targetPhaseMarginDeg);
-            axis.gains = buildGains(rec, axis.sensitivity, axis.stepResponse);
+            const rec = recommendGains(axis.transferFunction, result.currentSliders, targetPhaseMarginDeg, axis.dLoop);
+            axis.gains = buildGains(rec, axis.sensitivity, axis.stepResponse, axis.gains.dTermUnmeasured);
         }
     }
 
@@ -211,6 +213,7 @@ function analyzeLog(data: Uint8Array, log: LogBoundary, targetPhaseMarginDeg: nu
             segmentSize,
             currentSliders,
             targetPhaseMarginDeg,
+            [sysConfig.rollPID, sysConfig.pitchPID, sysConfig.yawPID][seg.axis][2],
         );
         if (axisResult) {
             axes[AXIS_NAMES[seg.axis]] = axisResult;
@@ -260,12 +263,18 @@ function extractCurrentSliders(sysConfig: SysConfig): Required<CurrentSliders> {
     };
 }
 
-function buildGains(rec: GainRecommendation, sensitivity: Sensitivity, stepResponse: StepResponse) {
+function buildGains(
+    rec: GainRecommendation,
+    sensitivity: Sensitivity,
+    stepResponse: StepResponse,
+    dTermUnmeasured: boolean,
+) {
     return {
         proposed: rec.proposed,
         bandwidth: rec.analysis.bandwidthHz,
         crossover: rec.analysis.openLoopCrossoverHz,
         phaseMargin: rec.analysis.phaseMarginDeg,
+        piPhaseMargin: rec.analysis.piPhaseMarginDeg,
         targetCrossover: rec.analysis.targetCrossoverHz,
         maxPhaseMargin: rec.analysis.maxAchievablePhaseMarginDeg,
         loopDelay: rec.analysis.loopDelayMs,
@@ -285,16 +294,47 @@ function buildGains(rec: GainRecommendation, sensitivity: Sensitivity, stepRespo
         riseTime: stepResponse.riseTimeMs,
         settlingTime: stepResponse.settlingTimeMs,
         coherencePct: rec.analysis.meanCoherence * 100,
+        // The axis runs D but it could not be measured from this log, so the
+        // margin and sensitivity above are those of the P/I loop only.
+        dTermUnmeasured,
     };
 }
 
-function computeAxisResult(
+// D loop of one chirp segment. It is null when the axis has no D, and also when
+// D could not be measured, which `dTermUnmeasured` tells apart.
+function measureDLoop(
+    seg: ChirpSegment,
+    chirpData: ChirpData,
+    sampleRate: number,
+    segmentSize: number,
+    dGain: number | undefined,
+) {
+    const pidD = chirpData.pidD[seg.axis];
+    const pidSum = chirpData.pidSum[seg.axis];
+    if (!pidSum) {
+        return { dLoop: null, dTermUnmeasured: dGain !== 0 };
+    }
+    if (!pidD) {
+        return { dLoop: null, dTermUnmeasured: false };
+    }
+    const segmentOf = (signal: Float32Array) => signal.subarray(seg.startIdx, seg.endIdx + 1);
+    // Firmware before 2026.6 leaves debug[3] at zero. The setpoint carries the
+    // same chirp, so it stands in as the reference there.
+    const excitation = segmentOf(chirpData.debug[3]);
+    const reference = excitation.some((value) => value !== 0) ? excitation : segmentOf(chirpData.setpoint[seg.axis]);
+    const dLoop = dLoopResponse(reference, segmentOf(pidD), segmentOf(pidSum), sampleRate, segmentSize);
+    return isDLoopUsable(dLoop) ? { dLoop, dTermUnmeasured: false } : { dLoop: null, dTermUnmeasured: true };
+}
+
+/** Analyse one chirp segment. `dGain` is the D gain from the log header, where it is known. */
+export function computeAxisResult(
     seg: ChirpSegment,
     chirpData: ChirpData,
     sampleRate: number,
     segmentSize: number,
     currentSliders: CurrentSliders,
     targetPhaseMarginDeg: number,
+    dGain?: number,
 ) {
     const len = seg.endIdx - seg.startIdx + 1;
     if (len < segmentSize) {
@@ -303,16 +343,18 @@ function computeAxisResult(
     const input = chirpData.setpoint[seg.axis].subarray(seg.startIdx, seg.endIdx + 1);
     const output = chirpData.gyro[seg.axis].subarray(seg.startIdx, seg.endIdx + 1);
     const tf = welchTransferFunction(input, output, sampleRate, segmentSize, 0.5);
-    const rec = recommendGains(tf, currentSliders, targetPhaseMarginDeg);
-    const sensitivity = computeSensitivity(tf);
+    const { dLoop, dTermUnmeasured } = measureDLoop(seg, chirpData, sampleRate, segmentSize, dGain);
+    const rec = recommendGains(tf, currentSliders, targetPhaseMarginDeg, dLoop);
+    const sensitivity = computeSensitivity(tf, dLoop);
     const stepResponse = computeStepResponse(tf, sampleRate, segmentSize);
     const spectrogram = computeSpectrogram(output, sampleRate);
     return {
         transferFunction: tf,
+        dLoop,
         sensitivity,
         stepResponse,
         spectrogram,
-        gains: buildGains(rec, sensitivity, stepResponse),
+        gains: buildGains(rec, sensitivity, stepResponse, dTermUnmeasured),
         sampleCount: len,
     };
 }

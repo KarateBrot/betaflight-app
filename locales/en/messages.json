@@ -568,8 +568,9 @@
     "autotuneBandwidth": { "message": "Bandwidth" },
     "autotuneCrossover": { "message": "Gain Crossover" },
     "autotunePhaseMargin": { "message": "Phase Margin" },
-    "autotuneTargetCrossover": { "message": "Crossover Limit" },
-    "autotuneMaxPhaseMargin": { "message": "Max Phase Margin" },
+    "autotunePiPhaseMargin": { "message": "P/I Phase Margin" },
+    "autotuneTargetCrossover": { "message": "P/I Crossover Limit" },
+    "autotuneMaxPhaseMargin": { "message": "Max P/I Phase Margin" },
     "autotunePredictedSensitivity": { "message": "Predicted Peak Sens." },
     "autotuneLoopDelay": { "message": "Loop Delay" },
     "autotuneTargetMargin": { "message": "Tuning target" },
@@ -577,16 +578,19 @@
     "autotuneMarginNormal": { "message": "Normal" },
     "autotuneMarginConservative": { "message": "Conservative" },
     "autotuneTargetUnreachable": {
-        "message": "$1: this craft cannot reach $2° of phase margin (its limit is about $3), so the gain is held rather than guessed. Choose a lower target, or add D to raise the limit."
+        "message": "$1: this craft cannot reach $2° of P/I phase margin (its limit is about $3), so this target does not set the gain. Choose a lower target."
     },
     "autotuneGainClamped": {
         "message": "$1: the measurement asks for a $2× gain change, but a single pass is limited to $3×. The crossover limit shown is not reached — apply, fly another chirp, and repeat."
     },
     "autotuneSensitivityBinds": {
-        "message": "$1: peak sensitivity, not phase margin, set the gain here. The loop passes close to −1 above crossover, so the recommendation stops short of the margin target."
+        "message": "$1: peak sensitivity of the P/I loop or of the full loop, not phase margin, set the gain here. That loop passes close to −1 above crossover, so the recommendation stops short of the margin target."
     },
     "autotuneSensitivityUnreachable": {
-        "message": "$1: no gain within one pass keeps peak sensitivity inside the robustness bound. The value proposed is the best available rather than a safe one — treat it as a starting point and re-measure."
+        "message": "$1: no gain within one pass keeps peak sensitivity inside the robustness bound for both the P/I loop and the full loop. The value proposed is the best available rather than a safe one — treat it as a starting point and re-measure. Too much D can also cause this."
+    },
+    "autotuneDTermUnmeasured": {
+        "message": "$1: the D term could not be measured from this log, so phase margin and peak sensitivity leave it out and can be far from the real values. Check that blackbox logs the PID fields, then fly the chirp again."
     },
     "autotuneResonantPeak": { "message": "Resonant Peak" },
     "autotuneCoherence": { "message": "Coherence" },

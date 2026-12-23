@@ -23,7 +23,7 @@
  * Focused blackbox log parser for chirp/autotune frequency response analysis.
  *
  * Extracts only the data relevant for chirp analysis from Betaflight
- * blackbox (.BBL) log files: setpoint, gyro, and debug fields during
+ * blackbox (.BBL) log files: setpoint, gyro, PID term and debug fields during
  * chirp-active segments.
  *
  * Depends on:
@@ -107,6 +107,10 @@ export interface ChirpData {
     setpoint: Float32Array[];
     gyro: Float32Array[];
     debug: Float32Array[];
+    /** Sum of the logged PID terms per axis, or null when the log does not carry them. */
+    pidSum: (Float32Array | null)[];
+    /** D term per axis, or null when the log has none: firmware leaves it out where D is 0. */
+    pidD: (Float32Array | null)[];
     segments: ChirpSegment[];
     sampleCount: number;
     totalFrames: number;
@@ -994,6 +998,8 @@ export function parseChirpLog(
     const setpointIdx = [fi["setpoint[0]"] ?? -1, fi["setpoint[1]"] ?? -1, fi["setpoint[2]"] ?? -1];
     const gyroIdx = [fi["gyroADC[0]"] ?? -1, fi["gyroADC[1]"] ?? -1, fi["gyroADC[2]"] ?? -1];
     const debugIdx = [fi["debug[0]"] ?? -1, fi["debug[1]"] ?? -1, fi["debug[2]"] ?? -1, fi["debug[3]"] ?? -1];
+    const pidSumIdx = [0, 1, 2].map((axis) => pidTermIndices(fi, axis));
+    const pidDIdx = [0, 1, 2].map((axis) => fi[`axisD[${axis}]`] ?? -1);
 
     // Verify essential fields exist
     for (let axis = 0; axis < 3; axis++) {
@@ -1029,8 +1035,10 @@ export function parseChirpLog(
     const rawSetpoint: number[][] = [[], [], []];
     const rawGyro: number[][] = [[], [], []];
     const rawDebug: number[][] = [[], [], [], []];
-    const sampleIndices = { setpointIdx, gyroIdx, debugIdx };
-    const sampleBuffers = { rawSetpoint, rawGyro, rawDebug };
+    const rawPidSum: number[][] = [[], [], []];
+    const rawPidD: number[][] = [[], [], []];
+    const sampleIndices = { setpointIdx, gyroIdx, debugIdx, pidSumIdx, pidDIdx };
+    const sampleBuffers = { rawSetpoint, rawGyro, rawDebug, rawPidSum, rawPidD };
     const segments: ChirpSegment[] = [];
 
     // 6. Parse binary frames
@@ -1095,6 +1103,8 @@ export function parseChirpLog(
             new Float32Array(rawDebug[2]),
             new Float32Array(rawDebug[3]),
         ],
+        pidSum: rawPidSum.map((values, axis) => (pidSumIdx[axis].length ? new Float32Array(values) : null)),
+        pidD: rawPidD.map((values, axis) => (pidDIdx[axis] === -1 ? null : new Float32Array(values))),
         segments,
         sampleCount,
         totalFrames: frameCount,
@@ -1102,6 +1112,19 @@ export function parseChirpLog(
     };
 
     return { sysConfig, chirpData };
+}
+
+/**
+ * Field indices of the terms the firmware adds up for one axis. Empty when P or I
+ * is missing: `blackbox_disable_pids` leaves them all out. D, F and S are optional,
+ * because firmware logs D and S only on an axis that uses them.
+ */
+function pidTermIndices(fi: FieldIndices, axis: number): number[] {
+    const [p, i, ...optional] = ["P", "I", "D", "F", "S"].map((term) => fi[`axis${term}[${axis}]`]);
+    if (p === undefined || i === undefined) {
+        return [];
+    }
+    return [p, i, ...optional.filter((index) => index !== undefined)];
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,12 +1159,17 @@ interface SampleIndices {
     setpointIdx: number[];
     gyroIdx: number[];
     debugIdx: number[];
+    /** Per axis, the fields that add up to the PID sum; empty when they are not logged. */
+    pidSumIdx: number[][];
+    pidDIdx: number[];
 }
 
 interface SampleBuffers {
     rawSetpoint: number[][];
     rawGyro: number[][];
     rawDebug: number[][];
+    rawPidSum: number[][];
+    rawPidD: number[][];
 }
 
 interface ParseContext {
@@ -1331,15 +1359,18 @@ function handleEventFrame(state: ParserState, ctx: ParseContext) {
 // ---------------------------------------------------------------------------
 
 /**
- * Extract the setpoint, gyro, and debug values from a decoded frame and
- * append them to the accumulation arrays.
+ * Extract the setpoint, gyro, PID term and debug values from a decoded frame
+ * and append them to the accumulation arrays. High resolution logging scales
+ * setpoint and gyro only, not the PID terms.
  */
 function collectSample(frame: Int32Array, indices: SampleIndices, buffers: SampleBuffers, hiResScale: number) {
-    const { setpointIdx, gyroIdx, debugIdx } = indices;
-    const { rawSetpoint, rawGyro, rawDebug } = buffers;
+    const { setpointIdx, gyroIdx, debugIdx, pidSumIdx, pidDIdx } = indices;
+    const { rawSetpoint, rawGyro, rawDebug, rawPidSum, rawPidD } = buffers;
     for (let axis = 0; axis < 3; axis++) {
         rawSetpoint[axis].push(frame[setpointIdx[axis]] * hiResScale);
         rawGyro[axis].push(frame[gyroIdx[axis]] * hiResScale);
+        rawPidSum[axis].push(pidSumIdx[axis].reduce((sum, index) => sum + frame[index], 0));
+        rawPidD[axis].push(frame[pidDIdx[axis]] ?? 0);
     }
     for (let d = 0; d < 4; d++) {
         rawDebug[d].push(frame[debugIdx[d]]);

@@ -78,8 +78,8 @@
 
         <!-- Notes on any axis where the recommendation is not simply the margin
              target met in full: the craft's phase peak caps the reachable
-             margin, the per-pass clamp cuts the change short, or robustness
-             rather than margin set the gain. -->
+             margin, the per-pass clamp cuts the change short, robustness rather
+             than margin set the gain, or the log does not show the D term. -->
         <p v-for="note in recommendationNotes" :key="note.key" class="text-sm text-dimmed">{{ note.text }}</p>
     </UiBox>
 </template>
@@ -99,7 +99,7 @@ type Gains = AxisResult["gains"];
 type ProposedSliders = Gains["proposed"];
 type NumericGainKey = { [K in keyof Gains]: Gains[K] extends number ? K : never }[keyof Gains];
 type NumericConfigKey = { [K in keyof SysConfig]-?: SysConfig[K] extends number ? K : never }[keyof SysConfig];
-type GainFlag = "gainClamped" | "sensitivityUnreachable" | "sensitivityBinds";
+type GainFlag = "gainClamped" | "sensitivityUnreachable" | "sensitivityBinds" | "dTermUnmeasured";
 type AnalysisAxes = AnalysisResult["axes"];
 
 interface AxisDef {
@@ -239,6 +239,14 @@ function axesFlagged(flag: GainFlag) {
 const recommendationNotes = computed(() => {
     const notes: { key: string; text: string }[] = [];
 
+    const unmeasured = axesFlagged("dTermUnmeasured");
+    if (unmeasured.length) {
+        notes.push({
+            key: "d-term-unmeasured",
+            text: i18n.getMessage("autotuneDTermUnmeasured", [unmeasured.join(", ")]),
+        });
+    }
+
     if (unreachableAxes.value.length) {
         notes.push({ key: "unreachable", text: unreachableMessage.value });
     }
@@ -305,6 +313,7 @@ const ANALYSIS_FIELDS: AnalysisField[] = [
     { key: "bandwidth", labelKey: "autotuneBandwidth", format: formatHz },
     { key: "crossover", labelKey: "autotuneCrossover", format: formatHz },
     { key: "phaseMargin", labelKey: "autotunePhaseMargin", format: formatDeg },
+    { key: "piPhaseMargin", labelKey: "autotunePiPhaseMargin", format: formatDeg },
     { key: "targetCrossover", labelKey: "autotuneTargetCrossover", format: formatHz },
     { key: "maxPhaseMargin", labelKey: "autotuneMaxPhaseMargin", format: formatDeg },
     { key: "loopDelay", labelKey: "autotuneLoopDelay", format: formatMs },

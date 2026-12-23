@@ -155,10 +155,9 @@ function getSensitivityTraces(): Trace<FrequencyPoint>[] {
             return [];
         }
         const s = axis.sensitivity;
-        const tf = axis.transferFunction;
         const points: FrequencyPoint[] = [];
         for (let i = 0; i < s.frequencies.length; i++) {
-            if (s.frequencies[i] > 0 && tf.coherence[i] >= COHERENCE_THRESHOLD) {
+            if (s.frequencies[i] > 0 && s.coherence[i] >= COHERENCE_THRESHOLD) {
                 points.push({
                     freq: s.frequencies[i],
                     magnitude: s.magnitude[i],
